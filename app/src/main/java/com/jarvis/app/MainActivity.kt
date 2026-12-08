@@ -64,6 +64,7 @@ class MainActivity : Activity() {
         askPermissions()
         showHome()
         if (prefs.serviceOn) startSvc()
+        if (prefs.wakeOn) startWake()
 
         val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         val sal = if (h < 6) "Buenas noches" else if (h < 13) "Buenos días" else if (h < 20) "Buenas tardes" else "Buenas noches"
@@ -90,7 +91,7 @@ class MainActivity : Activity() {
     // ---------- permisos y servicio ----------
 
     private fun askPermissions() {
-        val need = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CALENDAR)
+        val need = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CALENDAR, Manifest.permission.READ_CONTACTS)
         if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
@@ -321,101 +322,34 @@ class MainActivity : Activity() {
 
     private fun run(raw: String) {
         add("Tú: $raw")
-        val n = Jarvis.norm(raw).replace(Regex("^(oye |hey |ok )?(jarvis|asistente)[, ]*"), "")
-
-        val dis = Regex(
-            "^(?:oye |hey )?(?:jarvis[, ]*)?(?:manda|m[aá]ndale|env[ií]a|env[ií]ale|publica|escribe|dile)\\s+(?:un mensaje\\s+)?(?:a |en |por )?discord\\s*(?:que|:)?\\s*(.+)$",
-            RegexOption.IGNORE_CASE
-        ).find(raw.trim())
-        if (dis != null) {
-            sendDiscord(dis.groupValues[1])
-            return
-        }
-
-        when {
-            Regex("hora (es|son)|dime la hora").containsMatchIn(n) ->
-                say("Son las ${Jarvis.hm(System.currentTimeMillis())}.")
-
-            Regex("(dia|fecha) (es|estamos)|fecha de hoy").containsMatchIn(n) ->
-                say("Hoy es " + Jarvis.dayText(System.currentTimeMillis()).let {
-                    java.text.SimpleDateFormat("EEEE d 'de' MMMM", Locale("es", "CL")).format(java.util.Date())
-                } + ".")
-
-            Regex("resumen|briefing|como viene (el|mi) dia|buenos dias").containsMatchIn(n) -> {
-                Thread {
-                    val b = Jarvis.briefing(this, prefs.name)
-                    runOnUiThread { say(b) }
-                }.start()
-            }
-
-            Regex("^(agrega|agregar|anota|crea|crear|agenda|agendame|recuerdame|programa)\\b").containsMatchIn(n) ->
-                addEvent(raw)
-
-            Regex("(que|cual).*(tengo|agenda|sigue|proximo)|mi agenda|proximos eventos|mis eventos|que hay (hoy|manana)").containsMatchIn(n) ->
-                agenda(n)
-
-            Regex("ajustes|configuracion|configurar").containsMatchIn(n) -> {
-                say("Aquí están tus ajustes.")
-                showSettings()
-            }
-
-            Regex("^(ayuda|que puedes hacer|comandos)").containsMatchIn(n) ->
-                say("Puedes decirme: qué hora es, qué tengo hoy, agrega reunión mañana a las 5, manda a Discord hola, o resumen del día.")
-
-            n.contains("gracias") -> say("Para eso estoy.")
-
-            else -> say("No entendí esa orden. Di ayuda para ver lo que sé hacer.")
-        }
-    }
-
-    private fun sendDiscord(text: String) {
-        Thread {
-            val err = Jarvis.discord(prefs.hook, text)
-            runOnUiThread { say(err ?: "Listo, enviado a Discord.") }
-        }.start()
-    }
-
-    private fun agenda(n: String) {
-        if (!Jarvis.hasCalendar(this)) {
-            say("Necesito permiso para leer tu calendario. Actívalo en los permisos de la app.")
+        val n = Jarvis.norm(raw)
+        if (Regex("\\b(ajustes|configuracion|configurar)\\b").containsMatchIn(n)) {
+            say("Aquí están tus ajustes.")
+            showSettings()
             return
         }
         Thread {
-            val now = System.currentTimeMillis()
-            val nd = n.replace("de la manana", "")
-            val sod = Jarvis.startOfDay(now)
-            val list: List<Ev> = when {
-                nd.contains("manana") -> Jarvis.events(this, sod + 86400000L, sod + 2 * 86400000L - 1)
-                nd.contains("hoy") -> Jarvis.events(this, now, sod + 86400000L - 1)
-                else -> Jarvis.events(this, now, now + 30L * 86400000L).take(3)
+            val r = try {
+                Commands.handle(this, raw, prefs)
+            } catch (e: Exception) {
+                "Algo falló con esa orden."
             }
-            val txt = if (list.isEmpty()) "No tienes eventos en ese periodo."
-            else list.joinToString(". ") { Jarvis.evLine(it) } + "."
-            runOnUiThread { say(txt) }
+            runOnUiThread { say(r) }
         }.start()
     }
 
-    private fun addEvent(raw: String) {
-        val ms = Jarvis.parseWhen(raw)
-        if (ms == null) {
-            say("Dime también cuándo, por ejemplo: agrega reunión mañana a las 5 de la tarde.")
+    private fun startWake() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            askPermissions()
             return
         }
-        val body = raw.replace(
-            Regex("^\\S+\\s+(?:(?:un|una|el|la)\\s+)?(?:evento|recordatorio)?\\s*(?:de |para |que )?", RegexOption.IGNORE_CASE),
-            ""
-        )
-        val title = Jarvis.cleanTitle(body).ifEmpty { "Evento" }
-        val i = Intent(Intent.ACTION_INSERT)
-            .setData(CalendarContract.Events.CONTENT_URI)
-            .putExtra(CalendarContract.Events.TITLE, title)
-            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, ms)
-            .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, ms + 3600000L)
+        prefs.wakeOn = true
         try {
-            startActivity(i)
-            say("Abrí tu calendario con $title, ${Jarvis.dayText(ms)} a las ${Jarvis.hm(ms)}. Solo toca guardar.")
+            startForegroundService(Intent(this, WakeService::class.java))
         } catch (e: Exception) {
-            say("No encontré una app de calendario en el celular.")
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Falta el permiso \"Mostrar sobre otras apps\" (en Ajustes)", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -461,6 +395,7 @@ class MainActivity : Activity() {
         val sRemD = sw("Copiar avisos a Discord", prefs.remDiscord)
         val sBrief = sw("Resumen diario activado", prefs.briefOn)
         val sSvc = sw("Activo en segundo plano y al prender el celular", prefs.serviceOn)
+        val sWake = sw("Escuchar «Jarvis» siempre (como Siri)", prefs.wakeOn)
 
         val save = btn("Guardar") {
             prefs.name = fName.text.toString().trim()
@@ -473,7 +408,9 @@ class MainActivity : Activity() {
             prefs.remDiscord = sRemD.isChecked
             prefs.briefOn = sBrief.isChecked
             prefs.serviceOn = sSvc.isChecked
+            prefs.wakeOn = sWake.isChecked
             if (prefs.serviceOn) startSvc() else stopService(Intent(this, JarvisService::class.java))
+            if (prefs.wakeOn) startWake() else stopService(Intent(this, WakeService::class.java))
             Toast.makeText(this, "Guardado", Toast.LENGTH_SHORT).show()
             showHome()
         }
@@ -489,6 +426,14 @@ class MainActivity : Activity() {
             }.start()
         }
         root.addView(test, lp(MATCH, WRAP, 0f, 8))
+
+        val overlayBtn = btn("Permitir que Jarvis aparezca sobre otras apps", true) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+            }
+        }
+        root.addView(overlayBtn, lp(MATCH, WRAP, 0f, 8))
 
         val battery = btn("Quitar límite de batería (recomendado)", true) {
             try {

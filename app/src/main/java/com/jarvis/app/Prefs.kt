@@ -38,6 +38,10 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("voice", true)
         set(v) { p.edit().putBoolean("voice", v).apply() }
 
+    var wakeOn: Boolean
+        get() = p.getBoolean("wakeOn", false)
+        set(v) { p.edit().putBoolean("wakeOn", v).apply() }
+
     var serviceOn: Boolean
         get() = p.getBoolean("serviceOn", true)
         set(v) { p.edit().putBoolean("serviceOn", v).apply() }
