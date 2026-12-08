@@ -25,13 +25,69 @@ object Commands {
 
     private var torchOn = false
 
-    /** Variantes con las que el reconocedor de voz suele escribir "Jarvis". */
-    val WAKE = Regex("(?i)\\b(jarvis|yarvis|jarbis|yarbis|harvis|charvis|garvis|darvis|jarvi|yarvi)\\b")
+    // ---------- palabra de activación ----------
+
+    private val WAKE_SET = setOf(
+        "jarvis", "yarvis", "jarbis", "yarbis", "harvis", "charvis", "garvis", "darvis",
+        "jarvi", "yarvi", "jarviz", "yarviz", "jarvin", "jervis", "yervis", "gervis"
+    )
+
+    private fun lev(a: String, b: String): Int {
+        var prev = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val cur = IntArray(b.length + 1)
+            cur[0] = i
+            for (j in 1..b.length) {
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
+            }
+            prev = cur
+        }
+        return prev[b.length]
+    }
+
+    private fun isWakeToken(tok: String): Boolean {
+        val w = Jarvis.norm(tok).replace(Regex("[^a-z]"), "")
+        if (w.length !in 4..9) return false
+        if (w in WAKE_SET) return true
+        if (w.length in 5..8 && lev(w, "jarvis") <= 1) return true
+        return w.length in 5..7 && lev(w, "jarvis") <= 2 && w[0] in "jyhgcd"
+    }
+
+    fun hasWake(text: String): Boolean = text.trim().split(Regex("\\s+")).any { isWakeToken(it) }
+
+    /** Separa el nombre de la orden: devuelve (¿dijo Jarvis?, orden sin el nombre). */
+    fun splitWake(text: String): Pair<Boolean, String> {
+        val toks = text.trim().split(Regex("\\s+"))
+        val idx = toks.indexOfFirst { isWakeToken(it) }
+        if (idx < 0) return false to text.trim()
+        val rest = (toks.take(idx) + toks.drop(idx + 1)).joinToString(" ")
+            .trim(' ', ',', '.', '!', '¡', '¿', '?')
+        return true to rest
+    }
+
+    // ---------- confirmaciones (apagar el celular, etc.) ----------
+
+    @Volatile
+    private var pending: (() -> String)? = null
+
+    @Volatile
+    private var pendingAt = 0L
+
+    fun ask(question: String, action: () -> String): String {
+        pending = action
+        pendingAt = System.currentTimeMillis()
+        return question
+    }
+
+    fun awaitingAnswer(): Boolean = pending != null && System.currentTimeMillis() - pendingAt < 20000
+
+    // ---------- textos ----------
 
     private const val HELP =
         "Puedes pedirme: buscar en Google, qué es o quién es algo, el clima, abrir una app, " +
             "poner alarmas y temporizadores, llamar o mandar WhatsApp, rutas en el mapa, música en YouTube, " +
-            "la linterna, el volumen, la batería, cuentas, chistes, tu agenda y mensajes a Discord."
+            "encender o apagar el Wi-Fi, el Bluetooth o los datos, el brillo, la linterna, el volumen, " +
+            "bloquear o apagar el celular, capturas de pantalla, tu agenda y mensajes a Discord."
 
     private val JOKES = listOf(
         "¿Qué le dice un jaguar a otro? Jaguar you.",
@@ -39,6 +95,32 @@ object Commands {
         "¿Qué hace una abeja en el gimnasio? Zumba.",
         "¿Cómo se despiden los químicos? Ácido un placer.",
         "¿Qué le dice un techo a otro techo? Techo de menos."
+    )
+
+    private val VERBS = mapOf(
+        "busques" to "busca", "buscar" to "busca", "abras" to "abre", "abrir" to "abre",
+        "pongas" to "pon", "poner" to "pon", "enciendas" to "enciende", "encender" to "enciende",
+        "prendas" to "prende", "prender" to "prende", "apagues" to "apaga", "apagar" to "apaga",
+        "llames" to "llama", "llamar" to "llama", "mandes" to "manda", "mandar" to "manda",
+        "envies" to "envia", "enviar" to "envia", "actives" to "activa", "activar" to "activa",
+        "desactives" to "desactiva", "desactivar" to "desactiva", "bloquees" to "bloquea",
+        "bloquear" to "bloquea", "subas" to "sube", "subir" to "sube", "bajes" to "baja",
+        "bajar" to "baja", "reinicies" to "reinicia", "reiniciar" to "reinicia",
+        "googlees" to "googlea", "investigues" to "investiga", "agregues" to "agrega",
+        "agregar" to "agrega", "crear" to "crea", "anotes" to "anota", "tomes" to "toma",
+        "tomar" to "toma", "quites" to "quita", "silencies" to "silencia", "silenciar" to "silencia",
+        "reproduzcas" to "reproduce", "reproducir" to "reproduce", "calcules" to "calcula",
+        "calcular" to "calcula", "traducir" to "traduce", "traduzcas" to "traduce"
+    )
+
+    private val FILLER = Regex(
+        "(?i)^(?:(?:oye|hey|ok|okey|hola|mira|a ver|no s[eé]|nose|bueno|entonces|porfa|por favor|" +
+            "puedes|podr[ií]as?|me puedes|me podr[ií]as|me haces el favor de|quiero que(?: me)?|" +
+            "necesito que(?: me)?|quisiera que(?: me)?|jarvis)[ ,]+)+"
+    )
+
+    private val QUESTION_LEAD = Regex(
+        "^(?:quiero saber|necesito saber|me gustaria saber|me puedes decir|dime)\\s+(?=(?:que|quien|como|cuando|donde|cuanto|por que|cual)\\b)"
     )
 
     // ---------- utilidades ----------
@@ -63,9 +145,9 @@ object Commands {
 
     private fun httpGet(url: String): String {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 8000
-        c.readTimeout = 8000
-        c.setRequestProperty("User-Agent", "Jarvis/2.0 (asistente android)")
+        c.connectTimeout = 6000
+        c.readTimeout = 6000
+        c.setRequestProperty("User-Agent", "Jarvis/3.0 (asistente android)")
         return try {
             c.inputStream.bufferedReader().use { it.readText() }
         } finally {
@@ -73,15 +155,33 @@ object Commands {
         }
     }
 
+    /** Quita el nombre, muletillas y deja el verbo en forma de orden ("abrir" -> "abre"). */
+    private fun clean(raw: String): String {
+        var q = splitWake(raw).second
+        q = q.replace(FILLER, "").replace(Regex("(?i)\\s*por favor\\s*$"), "").trim().trim(',', '.', '!', ' ')
+        val sp = q.indexOf(' ')
+        val first = if (sp < 0) q else q.substring(0, sp)
+        VERBS[Jarvis.norm(first)]?.let { q = it + (if (sp < 0) "" else q.substring(sp)) }
+        return q
+    }
+
     // ---------- entrada principal ----------
 
     fun handle(ctx: Context, raw: String, prefs: Prefs): String {
-        var q = WAKE.replace(raw.trim(), "").trim().trim(',', '.', '!', ' ')
-        q = q.replace(Regex("(?i)^(oye|hey|ok|hola)[, ]+"), "")
-            .replace(Regex("(?i)\\s*por favor\\s*$"), "")
-            .trim()
+        val q = clean(raw)
         if (q.isEmpty()) return "Dime."
-        val n = Jarvis.norm(q)
+        var n = Jarvis.norm(q).replace(QUESTION_LEAD, "")
+
+        // respuesta a una confirmación pendiente
+        val p = pending
+        if (p != null) {
+            val fresh = System.currentTimeMillis() - pendingAt < 20000
+            pending = null
+            if (fresh) {
+                if (Regex("^(si|claro|confirmo|dale|hazlo|adelante|ok|okey|de una|por supuesto)\\b").containsMatchIn(n)) return p()
+                if (Regex("^(no|cancela|cancelar|olvidalo|mejor no|para)\\b").containsMatchIn(n)) return "Cancelado."
+            }
+        }
 
         // cortesía e identidad
         if (Regex("^(gracias|muchas gracias)").containsMatchIn(n)) return "Para eso estoy."
@@ -99,6 +199,7 @@ object Commands {
         if (Regex("bateria|cuanta carga").containsMatchIn(n)) return battery(ctx)
         if (Regex("linterna|\\bflash\\b").containsMatchIn(n)) return torch(ctx, n)
         if (Regex("volumen|silenciar|silencio").containsMatchIn(n)) return volume(ctx, n)
+        PhoneControl.handle(ctx, n)?.let { return it }
 
         // alarmas y temporizadores (antes que agendar eventos)
         if (Regex("temporizador|\\btimer\\b|cronometro").containsMatchIn(n) ||
@@ -111,7 +212,7 @@ object Commands {
             return Jarvis.briefing(ctx, prefs.name)
         if (Regex("(que|cual).*(tengo|agenda)|mi agenda|proximos eventos|mis eventos|que hay (hoy|manana)").containsMatchIn(n))
             return agenda(ctx, n)
-        if (Regex("^(agrega|agregar|anota|crea|crear|agenda|agendame|recuerdame|programa)\\b").containsMatchIn(n))
+        if (Regex("^(agrega|anota|crea|agenda|agendame|recuerdame|programa)\\b").containsMatchIn(n))
             return addEvent(ctx, q)
 
         // Discord
@@ -127,7 +228,7 @@ object Commands {
         ).find(q)?.let { return whatsapp(ctx, it.groupValues[1].trim(), it.groupValues[2].trim()) }
 
         // llamadas
-        Regex("^(?:llama|llamar|llamale|marca|telefonea)\\s+(?:a|al|a la)?\\s*(.+)").find(n)?.let {
+        Regex("^(?:llama|llamale|marca|telefonea)\\s+(?:a|al|a la)?\\s*(.+)").find(n)?.let {
             return call(ctx, it.groupValues[1].trim())
         }
 
@@ -140,6 +241,17 @@ object Commands {
             val ok = view(ctx, "geo:0,0?q=" + enc(q))
             return if (ok) "Busco en el mapa." else "No pude abrir el mapa."
         }
+
+        // traducción
+        Regex("^(?:traduce|traduceme)\\s+(.+?)\\s+(?:al|en|a)\\s+(ingles|frances|portugues|aleman|italiano|japones|chino|espanol)$")
+            .find(n)?.let {
+                val code = mapOf(
+                    "ingles" to "en", "frances" to "fr", "portugues" to "pt", "aleman" to "de",
+                    "italiano" to "it", "japones" to "ja", "chino" to "zh-CN", "espanol" to "es"
+                )[it.groupValues[2]] ?: "en"
+                view(ctx, "https://translate.google.com/?sl=auto&tl=$code&op=translate&text=" + enc(it.groupValues[1]))
+                return "Abro el traductor."
+            }
 
         // YouTube y música
         if (n.contains("youtube") && Regex("^(busca|buscame|pon|ponme|reproduce|toca|muestrame)\\b").containsMatchIn(n)) {
@@ -182,12 +294,11 @@ object Commands {
         }
 
         // imágenes y búsqueda en Google
-        Regex("^(?:busca|buscame|muestrame)\\s+(?:imagenes|fotos)\\s+de\\s+(.+)").find(n)?.let {
+        Regex("^(?:busca|buscame|muestrame)\\s+(?:en google\\s+)?(?:imagenes|fotos)\\s+de\\s+(.+)").find(n)?.let {
             view(ctx, "https://www.google.com/search?tbm=isch&q=" + enc(it.groupValues[1]))
             return "Busco imágenes de ${it.groupValues[1]}."
         }
-        Regex("^(?:busca|buscame|buscar|googlea|googleame|investiga)\\s+(.+)").find(n)?.let {
-            val term = it.groupValues[1].replace(Regex("\\s*en (google|internet|la web)\\s*$"), "").trim()
+        searchTerm(n)?.let { term ->
             google(ctx, term)
             return "Busco $term en Google."
         }
@@ -197,20 +308,34 @@ object Commands {
             ?: Regex("^(?:que significa|que quiere decir|cuentame (?:de|sobre|acerca de)|hablame (?:de|sobre)|dime algo (?:de|sobre))\\s+(.+)")
                 .find(n)?.groupValues?.get(1)
         if (topic != null) {
-            val a = wiki(topic.removePrefix("el ").removePrefix("la ").trim())
+            val a = wiki(topic.removePrefix("el ").removePrefix("la ").removePrefix("los ").removePrefix("las ").trim())
             if (a != null) return a
-            google(ctx, q)
+            google(ctx, n)
             return "No encontré un resumen. Te muestro los resultados en Google."
         }
 
         // abrir apps
-        Regex("^(?:abre|abrir|abri|inicia|lanza|ejecuta)\\s+(?:la app de |la aplicacion de |la aplicacion |la app |el |la )?(.+)").find(n)?.let {
+        Regex("^(?:abre|abri|inicia|lanza|ejecuta|entra a|ve a)\\s+(?:la app de |la aplicacion de |la aplicacion |la app |el |la )?(.+)").find(n)?.let {
             return openApp(ctx, it.groupValues[1].trim())
         }
 
         // si no entendí, lo busco en Google
-        google(ctx, q)
+        google(ctx, n)
         return "No estoy seguro de eso. Lo busco en Google."
+    }
+
+    /** "busca en Google qué es X", "busca X en internet", "googlea X"... */
+    private fun searchTerm(n: String): String? {
+        var m = Regex(
+            "^(?:busca|buscame|googlea|googleame|investiga|averigua|encuentra|encuentrame|consulta)\\s+" +
+                "(?:en\\s+(?:google|internet|la web|el navegador|chrome)\\s+)?" +
+                "(?:sobre\\s+|acerca de\\s+|informacion (?:de|sobre)\\s+)?(.+)$"
+        ).find(n)
+        if (m == null) m = Regex("^en\\s+(?:google|internet|la web)\\s+(?:busca(?:me)?\\s+)?(.+)$").find(n)
+        if (m == null) m = Regex("^google\\s+(.+)$").find(n)
+        return m?.groupValues?.get(1)
+            ?.replace(Regex("\\s+en\\s+(google|internet|la web)\\s*$"), "")
+            ?.trim()?.ifEmpty { null }
     }
 
     // ---------- teléfono ----------
@@ -218,7 +343,7 @@ object Commands {
     private fun battery(ctx: Context): String {
         val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-        return "Tienes ${pct} por ciento de batería" + (if (bm.isCharging) ", cargando." else ".")
+        return "Tienes $pct por ciento de batería" + (if (bm.isCharging) ", cargando." else ".")
     }
 
     private fun torch(ctx: Context, n: String): String {
@@ -293,7 +418,8 @@ object Commands {
             .putExtra(AlarmClock.EXTRA_LENGTH, secs)
             .putExtra(AlarmClock.EXTRA_MESSAGE, "Jarvis")
             .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-        return if (open(ctx, i)) "Temporizador de ${m.groupValues[1]} ${m.groupValues[2]}${if (v == 1) "" else "s"}." else "No pude poner el temporizador."
+        return if (open(ctx, i)) "Temporizador de ${m.groupValues[1]} ${m.groupValues[2]}${if (v == 1) "" else "s"}."
+        else "No pude poner el temporizador."
     }
 
     // ---------- agenda ----------
@@ -382,20 +508,12 @@ object Commands {
     // ---------- apps ----------
 
     private fun openApp(ctx: Context, name: String): String {
-        val target = Jarvis.norm(name)
-        val pm = ctx.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val hit = pm.queryIntentActivities(intent, 0)
-            .map { it to Jarvis.norm(it.loadLabel(pm).toString()) }
-            .filter { it.second.length >= 3 && (it.second.contains(target) || target.contains(it.second)) }
-            .minByOrNull { it.second.length }
-        if (hit == null) {
+        val launch = AppIndex.launchIntent(ctx, name)
+        if (launch == null) {
             google(ctx, name)
             return "No encontré la app $name. La busco en Google."
         }
-        val launch = pm.getLaunchIntentForPackage(hit.first.activityInfo.packageName)
-            ?: return "No pude abrir $name."
-        return if (open(ctx, launch)) "Abriendo ${hit.first.loadLabel(pm)}." else "No pude abrir $name."
+        return if (open(ctx, launch)) "Abriendo $name." else "No pude abrir $name."
     }
 
     // ---------- respuestas habladas ----------

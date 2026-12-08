@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="jarvis_bg">#050B14</color>
+    <string name="access_desc">Permite que Jarvis apague el celular, bloquee la pantalla, saque capturas y active el Wi-Fi o el Bluetooth cuando tú se lo pidas por voz.</string>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/jarvis_bg</item>
+        <item name="android:statusBarColor">@color/jarvis_bg</item>
+        <item name="android:navigationBarColor">@color/jarvis_bg</item>
+        <item name="android:colorAccent">#27D3FF</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

@@ -20,7 +20,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import java.util.Locale
 
 /**
  * Escucha todo el tiempo esperando la palabra «Jarvis» (como Siri).
@@ -39,8 +38,17 @@ class WakeService : Service() {
     private var wakeSeen = false
     private var busy = false      // ejecutando o hablando
     private var active = false    // el reconocedor está escuchando
+    private var paused = false    // la pantalla de Jarvis está usando el micrófono
     private var running = false
     private var errCount = 0
+
+    /** Si dejas de hablar ~1 segundo, termina antes de esperar el silencio largo del sistema. */
+    private val stopRun = Runnable {
+        try {
+            rec?.stopListening()
+        } catch (e: Exception) {
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -51,9 +59,10 @@ class WakeService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH, "Jarvis te escucha", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Respuestas de Jarvis", NotificationManager.IMPORTANCE_HIGH))
+        AppIndex.warm(this)
         tts = TextToSpeech(this) { st ->
             if (st == TextToSpeech.SUCCESS) {
-                tts?.language = Locale("es", "CL")
+                tts?.let { VoiceUtil.setup(it, prefs.speed) }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) { main.post { afterSpeak() } }
@@ -65,10 +74,27 @@ class WakeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            prefs.wakeOn = false
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                prefs.wakeOn = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_PAUSE -> {
+                paused = true
+                main.removeCallbacks(stopRun)
+                try {
+                    rec?.cancel()
+                } catch (e: Exception) {
+                }
+                active = false
+                return START_STICKY
+            }
+            ACTION_RESUME -> {
+                paused = false
+                main.postDelayed({ listen() }, 500)
+                return START_STICKY
+            }
         }
         if (!prefs.wakeOn ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -123,7 +149,7 @@ class WakeService : Service() {
     // ---------- escucha ----------
 
     private fun listen() {
-        if (!running || busy || active) return
+        if (!running || busy || active || paused) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             stopSelf()
             return
@@ -136,8 +162,17 @@ class WakeService : Service() {
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-CL")
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Ayuda al reconocedor a acertar el nombre y las palabras más usadas.
+            i.putStringArrayListExtra(
+                RecognizerIntent.EXTRA_BIASING_STRINGS,
+                arrayListOf("Jarvis", "Jarvis abre", "Jarvis busca", "WhatsApp", "YouTube", "Wi-Fi", "Bluetooth", "Google")
+            )
+        }
         try {
             active = true
             rec?.startListening(i)
@@ -160,6 +195,11 @@ class WakeService : Service() {
         active = false
     }
 
+    private fun scheduleEarlyStop() {
+        main.removeCallbacks(stopRun)
+        main.postDelayed(stopRun, 1000)
+    }
+
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {}
         override fun onBeginningOfSpeech() {}
@@ -169,15 +209,25 @@ class WakeService : Service() {
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onPartialResults(partialResults: Bundle?) {
-            if (mode != 0 || wakeSeen) return
             val l = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
-            if (l.any { Commands.WAKE.containsMatchIn(it) }) {
-                wakeSeen = true
-                overlay.show("JARVIS", "Te escucho…")
+            if (l.isEmpty()) return
+            if (mode == 0) {
+                if (!wakeSeen && l.any { Commands.hasWake(it) }) {
+                    wakeSeen = true
+                    overlay.show("JARVIS", "Te escucho…")
+                }
+                if (wakeSeen) {
+                    val hit = l.firstOrNull { Commands.hasWake(it) }
+                    if (hit != null && Commands.splitWake(hit).second.length >= 3) scheduleEarlyStop()
+                }
+            } else if (l[0].isNotBlank()) {
+                overlay.show("TÚ DIJISTE", l[0])
+                scheduleEarlyStop()
             }
         }
 
         override fun onResults(results: Bundle?) {
+            main.removeCallbacks(stopRun)
             active = false
             errCount = 0
             val l = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
@@ -186,26 +236,27 @@ class WakeService : Service() {
                 if (text.isEmpty()) giveUp("No te escuché.") else process(text)
                 return
             }
-            val hit = l.firstOrNull { Commands.WAKE.containsMatchIn(it) }
+            val hit = l.firstOrNull { Commands.hasWake(it) }
             if (hit == null) {
                 wakeSeen = false
                 overlay.hide()
-                restartLater(150)
+                restartLater(120)
                 return
             }
-            val m = Commands.WAKE.find(hit)!!
-            val rest = hit.substring(m.range.last + 1).trim(' ', ',', '.', '!')
+            val rest = Commands.splitWake(hit).second
             if (rest.length >= 3) {
                 process(rest)
             } else {
                 mode = 1
                 overlay.show("JARVIS", "Dime…")
-                restartLater(100)
+                restartLater(80)
             }
         }
 
         override fun onError(error: Int) {
+            main.removeCallbacks(stopRun)
             active = false
+            if (paused) return
             if (mode == 1) {
                 giveUp("No te escuché.")
                 return
@@ -214,12 +265,12 @@ class WakeService : Service() {
                 // Oyó el nombre pero la frase se cortó: pasa a esperar la orden.
                 mode = 1
                 overlay.show("JARVIS", "Dime…")
-                restartLater(100)
+                restartLater(80)
                 return
             }
             overlay.hide()
             when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartLater(200)
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> restartLater(150)
                 SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                     resetRecognizer()
                     restartLater(1200)
@@ -241,7 +292,7 @@ class WakeService : Service() {
         wakeSeen = false
         overlay.show("JARVIS", msg)
         overlay.hideLater(1800)
-        restartLater(900)
+        restartLater(700)
     }
 
     private fun process(text: String) {
@@ -262,16 +313,22 @@ class WakeService : Service() {
         if (prefs.voice && ttsReady) {
             tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, Bundle(), "reply")
         } else {
-            main.postDelayed({ afterSpeak() }, 1500)
+            main.postDelayed({ afterSpeak() }, 1200)
         }
     }
 
     private fun afterSpeak() {
-        overlay.hideLater(2500)
         busy = false
-        mode = 0
         wakeSeen = false
-        main.postDelayed({ listen() }, 400)
+        if (Commands.awaitingAnswer()) {
+            // Jarvis hizo una pregunta (por ejemplo, confirmar que apague el celular): escucha sin pedir el nombre.
+            mode = 1
+            overlay.show("JARVIS", "Di sí o no…")
+        } else {
+            mode = 0
+            overlay.hideLater(2200)
+        }
+        main.postDelayed({ listen() }, 300)
     }
 
     private fun notifyReply(text: String) {
@@ -289,5 +346,7 @@ class WakeService : Service() {
         const val CH = "jarvis_wake"
         const val CH_ALERT = "jarvis_replies"
         const val ACTION_STOP = "com.jarvis.app.STOP_WAKE"
+        const val ACTION_PAUSE = "com.jarvis.app.PAUSE_WAKE"
+        const val ACTION_RESUME = "com.jarvis.app.RESUME_WAKE"
     }
 }

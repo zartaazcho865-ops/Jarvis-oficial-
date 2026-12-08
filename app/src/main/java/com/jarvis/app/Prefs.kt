@@ -38,6 +38,10 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("voice", true)
         set(v) { p.edit().putBoolean("voice", v).apply() }
 
+    var speed: Float
+        get() = p.getFloat("speed", 1.05f)
+        set(v) { p.edit().putFloat("speed", v).apply() }
+
     var wakeOn: Boolean
         get() = p.getBoolean("wakeOn", false)
         set(v) { p.edit().putBoolean("wakeOn", v).apply() }

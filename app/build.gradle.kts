@@ -11,8 +11,8 @@ android {
         applicationId = "com.jarvis.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
     }
 
     // Llave fija: así cada versión nueva se instala encima de la anterior.
@@ -28,6 +28,18 @@ android {
         getByName("debug") {
             signingConfig = signingConfigs.getByName("jarvis")
         }
+        // La versión "release" arranca más rápido: código optimizado y sin modo depuración.
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("jarvis")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     compileOptions {

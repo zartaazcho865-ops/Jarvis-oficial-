@@ -26,10 +26,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - name: Compilar
-        run: gradle assembleDebug --no-daemon
+      - name: Compilar (versión rápida)
+        run: gradle assembleRelease --no-daemon
       - name: Renombrar APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk Jarvis.apk
+        run: cp app/build/outputs/apk/release/app-release.apk Jarvis.apk
       - name: Publicar para descargar desde el celular
         uses: softprops/action-gh-release@v2
         with:
